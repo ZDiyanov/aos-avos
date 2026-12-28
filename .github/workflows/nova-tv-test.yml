@@ -1,0 +1,80 @@
+# Builds Nova with PR #25 as a separate debug app ("Nova AV1 test") that can be
+# installed next to the Play Store version. Only runs on the tv-test-build branch.
+name: Nova TV test build
+
+on:
+  push:
+    branches: [ tv-test-build ]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nasm meson ninja-build build-essential pkg-config
+          curl -fsSL https://storage.googleapis.com/git-repo-downloads/repo | sudo tee /usr/local/bin/repo > /dev/null
+          sudo chmod a+x /usr/local/bin/repo
+
+      - name: Get the Nova sources
+        run: |
+          git config --global user.name ci
+          git config --global user.email ci@localhost
+          git config --global color.ui false
+          mkdir nova && cd nova
+          repo init -u https://github.com/nova-video-player/aos-AVP -b nova --depth=1
+          repo sync -c --no-tags -j8
+
+      - name: Apply PR 25
+        run: |
+          curl -fsSL https://github.com/nova-video-player/aos-avos/pull/25.diff -o pr25.diff
+          git -C nova/native/avos apply -v "$PWD/pr25.diff"
+          grep -q "_av1_hidden_key_refresh_flags" nova/native/avos/Source/stream_parser_ffmpeg.c
+
+      - name: Give the test app its own identity
+        working-directory: nova
+        run: |
+          sed -i 's/applicationId = "org.courville.nova"/applicationId = "org.courville.nova.av1test"/' Video/build.gradle
+          sed -i '/android:sharedUserId=/d; /android:sharedUserMaxSdkVersion=/d' Video/AndroidManifest.xml
+          sed -i 's/com\.archos\.media\.videocommunity/com.archos.media.videoav1test/g; s/com\.archos\.media\.scrapercommunity/com.archos.media.scraperav1test/g; s/browser\.SearchProviderVideocommunity/browser.SearchProviderVideoav1test/g' \
+            Video/AndroidManifest.xml Video/res/xml/searchable_video.xml MediaLib/src/com/archos/mediaprovider/ArchosMediaCommon.java
+          sed -i 's/"org\.courville\.nova\.provider"/"org.courville.nova.av1test.provider"/' Video/src/main/java/com/archos/mediacenter/video/utils/PlayUtils.java
+          sed -i 's#Android/data/org\.courville\.nova/#Android/data/org.courville.nova.av1test/#' \
+            FileCoreLibrary/src/com/archos/filecorelibrary/FileUtilsQ.java FileCoreLibrary/src/com/archos/filecorelibrary/samba/SambaConfiguration.java
+          sed -i 's#<string name="nova">[^<]*</string>#<string name="nova">Nova AV1 test</string>#' Video/res/values/donottranslate.xml
+          grep -q 'applicationId = "org.courville.nova.av1test"' Video/build.gradle
+          grep -q 'Nova AV1 test' Video/res/values/donottranslate.xml
+          ! grep -nE 'sharedUserId|videocommunity|scrapercommunity|SearchProviderVideocommunity' Video/AndroidManifest.xml
+
+      - name: Build
+        working-directory: nova/Video
+        env:
+          NDK_CPU_X86: '0'
+          NDK_CPU_X86_64: '0'
+          MAKE_JOBS: '4'
+        run: ./gradlew --no-daemon -Dorg.gradle.jvmargs=-Xmx4g :packageNoamazonDebug
+
+      - name: Collect the APKs
+        run: |
+          mkdir apk
+          for abi in armeabi-v7a arm64-v8a; do
+            f=$(find nova/Video/build/outputs nova/Video/build/intermediates -name "*$abi*debug*.apk" | head -n 1)
+            cp "$f" "apk/nova-av1-test-$abi.apk"
+            unzip -l "apk/nova-av1-test-$abi.apk" | grep "lib/$abi/libavos"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nova-av1-test
+          path: apk/*.apk
+          retention-days: 14
